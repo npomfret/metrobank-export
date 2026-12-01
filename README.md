@@ -18,8 +18,9 @@ Edit `config.json` with your account details:
   "curlFile": "curl.txt",
   "accounts": [
     {
-      "name": "YOUR EXACT ACCOUNT NAME",
-      "outputDir": "./data",
+      "accountId": "12345678",
+      "transactionsDir": "./data/transactions",
+      "statementsDir": "./data/statements",
       "cutoffDate": "2021-01"
     }
   ]
@@ -29,12 +30,13 @@ Edit `config.json` with your account details:
 | Field | Description |
 |---|---|
 | `curlFile` | Path to a file containing a copied cURL command (see below) |
-| `accounts` | Array of account configs. Each entry has `name` (required), `outputDir` (required), and `cutoffDate` (optional). Run `npm run discover` to see available account names |
-| `accounts[].name` | Account name as it appears in Metro Bank's system |
-| `accounts[].outputDir` | Where to save downloaded files for this account. Supports `~` for home directory |
+| `accounts` | Array of account configs. Each entry has `accountId`, `transactionsDir` and `statementsDir` (required), and `cutoffDate` (optional) |
+| `accounts[].accountId` | Metro Bank account number. Run `npm run discover` to list your accounts and their IDs |
+| `accounts[].transactionsDir` | Folder for this account's monthly transaction CSVs. Supports `~` for home directory |
+| `accounts[].statementsDir` | Folder for this account's monthly statement PDFs. Supports `~` for home directory |
 | `accounts[].cutoffDate` | Optional. Earliest month to sync, in YYYY-MM format. Defaults to 5 years back. See [Data cutoff limits](#data-cutoff-limits) below |
 
-Each account can have its own output directory and cutoff date, allowing you to funnel data from different accounts to different locations. Account IDs, currency codes, and entity IDs are all auto-discovered from the API.
+Each account has its own folders (accounts cannot share a folder) and cutoff date. Account names, currency codes and entity IDs are discovered from the API.
 
 ## Getting the cURL command
 
@@ -64,7 +66,7 @@ Sync a single month (useful for testing):
 npm run test-month -- 2025-01
 ```
 
-Re-download even if files already exist:
+Re-download even if files already exist (an existing statement is replaced in place, keeping its file name):
 
 ```
 npm run test-month -- 2025-01 --force
@@ -86,29 +88,28 @@ npm run find-cutoff
 
 ## What it does
 
-- Auto-discovers account details (entityId, accountId, currencyCode) from the API
+- Auto-discovers account details (entityId, accountName, currencyCode) from the API
 - Downloads **CSV transaction data** for each month, one file per month
 - Downloads **PDF monthly statements**
 - Skips the current (incomplete) month
-- Skips months that have already been downloaded
+- Skips months that have already been downloaded (any statement PDF whose name starts with that month's `YYYY.MM.DD - Metro Bank - statement` prefix counts, including hand-renamed `statement copy` files)
 - Sets each file's last-modified timestamp to the end of that month
 - Works backwards from the most recent complete month, stopping when it hits already-synced data
 
 ## Output structure
 
 ```
-data/
-  transactions/
-    GBP/
-      2024-01-01-GBP-transactions.csv
-      2024-02-01-GBP-transactions.csv
-      ...
-  statements/
-    GBP/
-      2024-01-01-GBP-statement.pdf
-      2024-02-01-GBP-statement.pdf
-      ...
+<transactionsDir>/
+  2024-01-01-GBP-transactions.csv
+  2024-02-01-GBP-transactions.csv
+  ...
+<statementsDir>/
+  2024.01.31 - Metro Bank - statement - GBP 1234.56.pdf
+  2024.02.29 - Metro Bank - statement - GBP 2345.67.pdf
+  ...
 ```
+
+A statement's name carries the month-end date and the closing balance. The balance comes from the first row (the newest transaction) of the newest transactions CSV for that month or earlier, since the bank writes no CSV for a month without transactions. If no such CSV exists, the statement is named without a balance. Transactions are synced before statements, over the same month range, so the month's CSV is in place first.
 
 ## Data cutoff limits
 

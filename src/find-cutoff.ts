@@ -1,31 +1,16 @@
 import fs from 'node:fs';
-import os from 'node:os';
 import { MetroBankApi, parseCurl } from './api';
-import { SyncConfig } from './types';
+import { loadConfig, resolvePath } from './config';
+import { endOfMonth, formatYYYYMM, formatYYYYMMDD, parseMonthYear } from './dates';
 
 // Finds the earliest month available for both transactions and PDF statements.
 // Usage: npm run find-cutoff
 
-function resolvePath(p: string): string {
-    if (p.startsWith('~/')) return os.homedir() + p.slice(1);
-    if (p === '~') return os.homedir();
-    return p;
-}
+const config = loadConfig(resolvePath(process.argv[2] ?? 'config.json'));
 
-const configPath = resolvePath(process.argv[2] ?? 'config.json');
-const config: SyncConfig = JSON.parse(fs.readFileSync(configPath, 'utf8'));
-
-const curlText = fs.readFileSync(resolvePath(config.curlFile), 'utf8');
+const curlText = fs.readFileSync(config.curlFile, 'utf8');
 const auth = parseCurl(curlText);
 const api = new MetroBankApi(auth);
-
-function formatYYYYMM(d: Date): string {
-    return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
-}
-
-function formatDate(d: Date): string {
-    return `${formatYYYYMM(d)}-${String(d.getDate()).padStart(2, '0')}`;
-}
 
 function monthToDate(m: number): Date {
     return new Date(Math.floor(m / 12), m % 12, 1);
@@ -33,13 +18,13 @@ function monthToDate(m: number): Date {
 
 async function testTransactionMonth(entityId: string, accountId: string, currencyCode: string, date: Date): Promise<boolean> {
     const start = new Date(date.getFullYear(), date.getMonth(), 1);
-    const end = new Date(date.getFullYear(), date.getMonth() + 1, 0);
+    const end = endOfMonth(date);
     try {
         await api.downloadTransactions({
             accountId,
             currencyCode,
-            transactionStartDate: formatDate(start),
-            transactionEndDate: formatDate(end),
+            transactionStartDate: formatYYYYMMDD(start),
+            transactionEndDate: formatYYYYMMDD(end),
             entityId,
         });
         return true;
@@ -74,8 +59,7 @@ async function findStatementCutoff(entityId: string, accountId: string): Promise
         if (statements.length === 0) return null;
 
         const earliest = statements[statements.length - 1];
-        const date = new Date(`02 ${earliest.monthYear}`);
-        return new Date(date.getFullYear(), date.getMonth(), 1);
+        return parseMonthYear(earliest.monthYear);
     } catch (err) {
         console.log(`  Failed: ${(err as Error).message}`);
         return null;
@@ -84,8 +68,7 @@ async function findStatementCutoff(entityId: string, accountId: string): Promise
 
 async function main() {
     console.log('Discovering accounts...');
-    const accountNames = config.accounts.map(a => a.name);
-    const accounts = await api.discoverAccounts(accountNames);
+    const accounts = await api.discoverAccounts(config.accounts.map(a => a.accountId));
 
     const now = new Date();
     const lo = (now.getFullYear() - 10) * 12 + now.getMonth();

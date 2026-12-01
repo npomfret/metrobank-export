@@ -2,8 +2,9 @@
   "curlFile": "curl.txt",
   "accounts": [
     {
-      "name": "YOUR EXACT ACCOUNT NAME",
-      "outputDir": "./data",
+      "accountId": "12345678",
+      "transactionsDir": "./data/transactions",
+      "statementsDir": "./data/statements",
       "cutoffDate": "2021-01"
     }
   ]

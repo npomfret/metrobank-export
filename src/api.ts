@@ -72,10 +72,10 @@ export class MetroBankApi {
     }
 
     /**
-     * Discovers all accounts across all entities.
-     * If `filterNames` is provided, only returns accounts whose name matches (case-insensitive).
+     * Discovers the accounts with the given account IDs across all entities.
+     * Throws, listing the available accounts, if any ID is not found.
      */
-    async discoverAccounts(filterNames?: string[]): Promise<Account[]> {
+    async discoverAccounts(accountIds: readonly string[]): Promise<Account[]> {
         const { entities } = await this.getEntitlements();
         const allAccounts: Account[] = [];
 
@@ -91,17 +91,13 @@ export class MetroBankApi {
             }
         }
 
-        if (!filterNames || filterNames.length === 0) return allAccounts;
-
-        const lowerNames = filterNames.map(n => n.toLowerCase());
-        const matched = allAccounts.filter(a => lowerNames.includes(a.accountName.toLowerCase()));
-
-        if (matched.length === 0) {
-            const available = allAccounts.map(a => `  - "${a.accountName}" (${a.currencyCode})`).join('\n');
-            throw new Error(`No accounts matched the names in config.\nAvailable accounts:\n${available}`);
+        const unknownIds = accountIds.filter(id => !allAccounts.some(a => a.accountId === id));
+        if (unknownIds.length > 0) {
+            const available = allAccounts.map(a => `  - ${a.accountId}: "${a.accountName}" (${a.currencyCode})`).join('\n');
+            throw new Error(`Unknown accountId(s) in config: ${unknownIds.join(', ')}\nAvailable accounts:\n${available}`);
         }
 
-        return matched;
+        return allAccounts.filter(a => accountIds.includes(a.accountId));
     }
 
     async listDocuments(entityId: string, accountId: string): Promise<DocumentListResponse> {

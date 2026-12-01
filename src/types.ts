@@ -12,15 +12,19 @@ export interface Account {
 }
 
 export interface AccountConfig {
-    name: string;
-    outputDir: string;
+    /** Metro Bank account number, as listed by `npm run discover`. */
+    readonly accountId: string;
+    /** Folder for monthly transaction CSVs. */
+    readonly transactionsDir: string;
+    /** Folder for monthly statement PDFs. */
+    readonly statementsDir: string;
     /** Earliest month to sync, e.g. "2020-01". Defaults to 5 years ago. */
-    cutoffDate?: string;
+    readonly cutoffDate?: string;
 }
 
 export interface SyncConfig {
-    curlFile: string;
-    accounts: AccountConfig[];
+    readonly curlFile: string;
+    readonly accounts: readonly AccountConfig[];
 }
 
 // --- API response shapes ---

@@ -1,41 +1,15 @@
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import { MetroBankApi, parseCurl } from './api';
-import { Account, SyncConfig } from './types';
-
-function resolvePath(p: string): string {
-    if (p.startsWith('~/')) return path.join(os.homedir(), p.slice(2));
-    if (p === '~') return os.homedir();
-    return p;
-}
+import { loadConfig, resolvePath } from './config';
+import { endOfMonth, formatYYYYMM, formatYYYYMMDD, parseMonthYear, parseYYYYMM } from './dates';
+import { closingBalance, findStatement, statementFileName, transactionsFileName } from './statements';
+import { Account, AccountConfig } from './types';
 
 const RATE_LIMIT_MS = 1000;
 const DEFAULT_MAX_HISTORY_YEARS = 5;
 
 // --- Date helpers ---
-
-function formatYYYYMM(date: Date): string {
-    const y = date.getFullYear();
-    const m = String(date.getMonth() + 1).padStart(2, '0');
-    return `${y}-${m}`;
-}
-
-function formatYYYYMMDD(date: Date): string {
-    return `${formatYYYYMM(date)}-${String(date.getDate()).padStart(2, '0')}`;
-}
-
-function endOfMonth(date: Date): Date {
-    // Day 0 of next month = last day of this month
-    return new Date(date.getFullYear(), date.getMonth() + 1, 0, 23, 59, 59, 999);
-}
-
-function parseMonthYear(monthYear: string): Date {
-    // API returns e.g. "Sep 2024"
-    const date = new Date(`02 ${monthYear}`);
-    if (isNaN(date.getTime())) throw new Error(`Cannot parse monthYear: "${monthYear}"`);
-    return new Date(date.getFullYear(), date.getMonth(), 1);
-}
 
 function sleep(ms: number): Promise<void> {
     return new Promise(resolve => setTimeout(resolve, ms));
@@ -43,12 +17,13 @@ function sleep(ms: number): Promise<void> {
 
 // --- Sync logic ---
 
-async function syncPdfs(api: MetroBankApi, account: Account, outputDir: string, cutoff: Date, force: boolean) {
-    const currentMonth = formatYYYYMM(new Date());
+async function syncPdfs(api: MetroBankApi, account: Account, acctConfig: AccountConfig, cutoff: Date, startMonth: Date, force: boolean) {
+    // Same range as syncCsvs, so every statement's month has had its transactions synced first.
+    const startMonthKey = formatYYYYMM(startMonth);
     const cutoffMonth = formatYYYYMM(cutoff);
     const { entityId, accountId, accountName, currencyCode } = account;
 
-    const dir = path.join(outputDir, 'statements', currencyCode);
+    const dir = acctConfig.statementsDir;
     fs.mkdirSync(dir, { recursive: true });
 
     console.log(`Syncing PDF statements for ${accountName} (${currencyCode})...`);
@@ -60,17 +35,29 @@ async function syncPdfs(api: MetroBankApi, account: Account, outputDir: string, 
         const date = parseMonthYear(item.monthYear);
         const month = formatYYYYMM(date);
 
-        if (month === currentMonth) continue;
+        if (month > startMonthKey) continue;
         if (month < cutoffMonth) break;
 
-        const filePath = path.join(dir, `${formatYYYYMMDD(date)}-${currencyCode}-statement.pdf`);
-
-        if (!force && fs.existsSync(filePath)) {
-            console.log(`  ${item.monthYear} already exists, done`);
+        const existing = findStatement(dir, date);
+        if (!force && existing) {
+            console.log(`  ${item.monthYear} already exists (${existing}), done`);
             break;
         }
 
-        console.log(`  ${item.monthYear}`);
+        let fileName: string;
+        if (existing) {
+            // --force: replace the month's existing file in place rather than adding a second one beside it
+            fileName = existing;
+        } else {
+            const balance = closingBalance(acctConfig.transactionsDir, currencyCode, date);
+            if (balance === undefined) {
+                console.log(`  ${item.monthYear}: no transactions CSV at or before this month, naming without balance`);
+            }
+            fileName = statementFileName(date, currencyCode, balance);
+        }
+        const filePath = path.join(dir, fileName);
+
+        console.log(`  ${item.monthYear} -> ${path.basename(filePath)}`);
         const { pdfContent } = await api.downloadDocument(entityId, accountId, item.docId);
         const pdfBuffer = Buffer.from(pdfContent, 'base64');
 
@@ -80,9 +67,9 @@ async function syncPdfs(api: MetroBankApi, account: Account, outputDir: string, 
     }
 }
 
-async function syncCsvs(api: MetroBankApi, account: Account, outputDir: string, cutoff: Date, startMonth: Date, force: boolean) {
+async function syncCsvs(api: MetroBankApi, account: Account, transactionsDir: string, cutoff: Date, startMonth: Date, force: boolean) {
     const { entityId, accountId, accountName, currencyCode } = account;
-    const dir = path.join(outputDir, 'transactions', currencyCode);
+    const dir = transactionsDir;
     fs.mkdirSync(dir, { recursive: true });
 
     console.log(`Syncing CSV transactions for ${accountName} (${currencyCode})...`);
@@ -90,9 +77,8 @@ async function syncCsvs(api: MetroBankApi, account: Account, outputDir: string, 
     let current = new Date(startMonth);
     while (current >= cutoff) {
         const startDate = formatYYYYMMDD(current);
-        const lastDay = new Date(current.getFullYear(), current.getMonth() + 1, 0);
-        const endDate = formatYYYYMMDD(lastDay);
-        const filePath = path.join(dir, `${startDate}-${currencyCode}-transactions.csv`);
+        const endDate = formatYYYYMMDD(endOfMonth(current));
+        const filePath = path.join(dir, transactionsFileName(current, currencyCode));
 
         if (!force && fs.existsSync(filePath)) {
             console.log(`  ${startDate} already exists, done`);
@@ -137,15 +123,15 @@ async function syncCsvs(api: MetroBankApi, account: Account, outputDir: string, 
 
 // --- Main ---
 
-function parseCliArgs(): { configPath: string; month?: string; force: boolean; } {
+function parseCliArgs(): { configPath: string; month?: Date; force: boolean; } {
     const args = process.argv.slice(2);
     let configPath = 'config.json';
-    let month: string | undefined;
+    let month: Date | undefined;
     let force = false;
 
     for (let i = 0; i < args.length; i++) {
         if (args[i] === '--month') {
-            month = args[++i];
+            month = parseYYYYMM(args[++i] ?? '');
         } else if (args[i] === '--force') {
             force = true;
         } else {
@@ -156,72 +142,49 @@ function parseCliArgs(): { configPath: string; month?: string; force: boolean; }
     return { configPath: resolvePath(configPath), month, force };
 }
 
-function loadConfig(configPath: string): SyncConfig {
-    if (!fs.existsSync(configPath)) {
-        throw new Error(`Config file not found: ${configPath}\nCopy config.example.json to config.json and fill in your details.`);
-    }
-    return JSON.parse(fs.readFileSync(configPath, 'utf8'));
-}
-
 async function main() {
     const { configPath, month: monthArg, force } = parseCliArgs();
     const config = loadConfig(configPath);
 
-    const curlFile = resolvePath(config.curlFile);
-
-    const curlText = fs.readFileSync(curlFile, 'utf8');
+    const curlText = fs.readFileSync(config.curlFile, 'utf8');
     const auth = parseCurl(curlText);
     const api = new MetroBankApi(auth);
 
     console.log('Discovering accounts...');
-    const discoveredAccounts = await api.discoverAccounts();
-    const discoveredNames = discoveredAccounts.map(a => a.accountName);
-
-    const unknownNames = config
-        .accounts
-        .filter(ac => !discoveredAccounts.some(d => d.accountName.toLowerCase() === ac.name.toLowerCase()))
-        .map(ac => ac.name);
-    if (unknownNames.length > 0) {
-        throw new Error(
-            `Unknown account(s) in config: ${unknownNames.map(n => `"${n}"`).join(', ')}\n`
-                + `Valid account names: ${discoveredNames.map(n => `"${n}"`).join(', ')}`,
-        );
-    }
+    const accounts = await api.discoverAccounts(config.accounts.map(ac => ac.accountId));
 
     for (const acctConfig of config.accounts) {
-        const account = discoveredAccounts.find(
-            a => a.accountName.toLowerCase() === acctConfig.name.toLowerCase(),
-        )!;
+        const account = accounts.find(a => a.accountId === acctConfig.accountId)!;
 
-        const outputDir = resolvePath(acctConfig.outputDir);
-        console.log(`\n=== ${account.accountName} (${account.currencyCode}) ===`);
-        console.log(`Output: ${path.resolve(outputDir)}`);
+        console.log(`\n=== ${account.accountName} (${account.currencyCode}, ${account.accountId}) ===`);
+        console.log(`Transactions: ${path.resolve(acctConfig.transactionsDir)}`);
+        console.log(`Statements:   ${path.resolve(acctConfig.statementsDir)}`);
 
         const now = new Date();
         let cutoff: Date;
         let startMonth: Date;
 
         if (monthArg) {
-            cutoff = new Date(monthArg + '-01');
+            cutoff = new Date(monthArg);
             startMonth = new Date(cutoff);
             console.log(`Month: ${formatYYYYMM(cutoff)}`);
         } else {
             cutoff = acctConfig.cutoffDate
-                ? new Date(acctConfig.cutoffDate + '-01')
+                ? parseYYYYMM(acctConfig.cutoffDate)
                 : new Date(now.getFullYear() - DEFAULT_MAX_HISTORY_YEARS, now.getMonth(), 1);
             startMonth = new Date(now.getFullYear(), now.getMonth() - 1, 1);
             console.log(`Range: ${formatYYYYMM(cutoff)} to ${formatYYYYMM(startMonth)} (current month ${formatYYYYMM(now)} skipped)`);
         }
 
         console.log('');
-        await syncCsvs(api, account, outputDir, cutoff, startMonth, force);
-        await syncPdfs(api, account, outputDir, cutoff, force);
+        await syncCsvs(api, account, acctConfig.transactionsDir, cutoff, startMonth, force);
+        await syncPdfs(api, account, acctConfig, cutoff, startMonth, force);
     }
 
     console.log('\nDone.');
 }
 
 main().catch(err => {
-    console.error(`Error: ${err.message}`);
+    console.error(`Error: ${err.message}${err.cause instanceof Error ? ` (${err.cause.message})` : ''}`);
     process.exit(1);
 });
